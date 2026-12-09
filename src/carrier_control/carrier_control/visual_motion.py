@@ -16,6 +16,11 @@ UR5_VISUAL_LIMITS = ((-math.tau, math.tau), (-math.tau, math.tau),
                      (-math.tau, math.tau), (-math.tau, math.tau))
 ARM_LAYOUT = 'swapped_mirrored'
 MACHINE_CLEARANCE_M = 0.05
+# Original visual workcell only. Calibrated against the expanded Humble UR5
+# and CAM-BOT attachment, with the fingers aimed across the top of the tower.
+MACHINE_APPROACH_XYZ = (-0.55814, 0.42993, 1.29077)
+MACHINE_CARRIER_POSE = (0.20926, -1.99734, 0.20957, -1.87547, -0.01511, -3.04029)
+MACHINE_APPROACH_RADIUS_M = 0.50
 
 
 def nearest_visual_route(start, configured_goal, limits=UR5_VISUAL_LIMITS):
@@ -48,6 +53,53 @@ def nearest_visual_route(start, configured_goal, limits=UR5_VISUAL_LIMITS):
         starts.append(a)
         goals.append(b)
     return starts, goals
+
+
+def uses_high_machine_approach(plan):
+    """Match the tall original tower and centered workpiece used for calibration."""
+    machine = plan.get("workcell", {}).get("stations", {}).get("CNC_MACHINE", {})
+    return (
+        machine.get("pose_xyz_m") == [-0.65, 0.75, 0.0]
+        and machine.get("pose_rpy_rad") == [0.0, 0.0, 0.0]
+        and machine.get("size_xyz_m") == [0.75, 0.70, 1.20]
+        and all(machine.get("targets", {}).get(target, [])[:2] == [0.0, 0.0]
+                for target in ("MACHINE_LOAD", "MACHINE_UNLOAD"))
+    )
+
+
+def machine_arm_pose(plan, opened):
+    """Aim both forearms toward the top of the original tower."""
+    shoulder = 0.291 if opened else 0.388
+    elbow = 0.86
+    if plan.get("visual_arm_layout") == ARM_LAYOUT:
+        return [shoulder, elbow, -shoulder, -elbow]
+    return [-shoulder, elbow, shoulder, elbow]
+
+
+def carrier_visual_route(plan, station, current):
+    """Return carrier segments and any local pose to prepare during a segment."""
+    goal = plan["stations"][station]["visual_carrier_joints"]
+    goals = [(goal, None)]
+    if uses_high_machine_approach(plan):
+        if station == "S1_RAW":
+            goals.insert(0, ([1.158, *goal[1:]], None))
+        elif station == "S2_STAGING":
+            goals.insert(0, ([-0.316, *goal[1:]], None))
+        elif station == "S3_MACHINE":
+            # Open and raise the local arms beside the tower before swinging in.
+            goals = [(current, machine_arm_pose(plan, opened=True)),
+                     (MACHINE_CARRIER_POSE, None)]
+        elif station == "S4_OUTPUT":
+            # Come back past staging before sweeping toward unloading.
+            staging = plan["stations"]["S2_STAGING"]["visual_carrier_joints"]
+            goals.insert(0, (staging, None))
+
+    segments = []
+    for goal, local_pose in goals:
+        start, end = nearest_visual_route(current, goal)
+        segments.append((start, end, local_pose))
+        current = end
+    return segments
 
 
 def workpiece_visual_route(workcell, start, start_target, target):

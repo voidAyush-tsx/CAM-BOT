@@ -7,8 +7,8 @@ import unittest
 import xml.etree.ElementTree as ET
 
 from carrier_control.visual_motion import (
-    nearest_visual_route, sample_workpiece_route, swapped_arm_plan,
-    UR5_VISUAL_LIMITS, workpiece_visual_route,
+    carrier_visual_route, machine_arm_pose, nearest_visual_route,
+    sample_workpiece_route, swapped_arm_plan, UR5_VISUAL_LIMITS, workpiece_visual_route,
 )
 from carrier_control.workcell_model import target_world_xyz
 
@@ -122,6 +122,31 @@ class TestVisualMotion(unittest.TestCase):
                                                    max(0.0, abs(local_y) - depth / 2))
                         if edge_distance <= radius:
                             self.assertGreaterEqual(z - half_height, top - 1e-9)
+
+    def test_original_carrier_prepares_its_arms_before_approaching_the_tall_tower(self):
+        plan = swapped_arm_plan(json.loads(CONFIG.read_text()))
+        stations = plan['stations']
+        staging = stations['S2_STAGING']['visual_carrier_joints']
+        legacy = stations['S3_MACHINE']['visual_carrier_joints']
+        prep, approach = carrier_visual_route(plan, 'S3_MACHINE', staging)
+        self.assertEqual(prep[0], prep[1])
+        self.assertEqual(prep[2], machine_arm_pose(plan, opened=True))
+        self.assertEqual(approach[0], prep[1])
+        self.assertIsNone(approach[2])
+        self.assertGreater(abs(math.sin(approach[1][1]) - math.sin(legacy[1])), 0.2)
+        self.assertGreater(abs(machine_arm_pose(plan, opened=False)[0]), abs(prep[2][0]))
+        retreat, _ = carrier_visual_route(plan, 'S4_OUTPUT', approach[1])
+        for joint, target in zip(retreat[1], staging):
+            self.assertAlmostEqual(math.remainder(joint - target, math.tau), 0.0)
+
+        for config in sorted(CONFIG.parent.glob('scenario_*.json')):
+            with self.subTest(layout=config.name):
+                other = swapped_arm_plan(json.loads(config.read_text()))
+                poses = other['stations']
+                self.assertEqual(carrier_visual_route(
+                    other, 'S3_MACHINE', poses['S2_STAGING']['visual_carrier_joints']
+                ), [(*nearest_visual_route(poses['S2_STAGING']['visual_carrier_joints'],
+                                           poses['S3_MACHINE']['visual_carrier_joints']), None)])
 
 
 if __name__ == '__main__':

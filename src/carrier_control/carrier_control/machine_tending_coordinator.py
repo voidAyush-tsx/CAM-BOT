@@ -32,7 +32,9 @@ from carrier_control.metrics import (
 from carrier_control.machine_tending_fsm import FSMError, MachineTendingFSM, StepOutcome
 from carrier_control.reachability import evaluate_reachability
 from carrier_control.visual_motion import (
-    nearest_visual_route, sample_workpiece_route, workpiece_visual_route,
+    carrier_visual_route, machine_arm_pose, MACHINE_APPROACH_RADIUS_M,
+    MACHINE_APPROACH_XYZ, nearest_visual_route, sample_workpiece_route,
+    uses_high_machine_approach, workpiece_visual_route,
 )
 from carrier_control.workflow import PROCESS_PHASES, WorkflowError, load_plan
 from carrier_control.waypoints import UR5_JOINT_NAMES
@@ -222,7 +224,8 @@ class MachineTendingCoordinator(Node):
                     "target": target_id,
                     "target_frame": self.plan["workcell"]["stations"][station_id]["frame"],
                     "visual_target_world_xyz_m": target_world_xyz(
-                        self.plan["workcell"], target_id
+                        self.plan["workcell"], target_id,
+                        for_workpiece=self.mode == "visual_simulation",
                     ),
                 })
         self._publish_json(self.task_publisher, payload)
@@ -472,6 +475,10 @@ class MachineTendingCoordinator(Node):
                 start_carrier, self.plan["stations"][station_name]["visual_carrier_joints"]
             )
         workpiece_target = self._state_target(next_state)
+        if (self.mode == "visual_simulation"
+                and workpiece_target in ("MACHINE_LOAD", "MACHINE_UNLOAD")
+                and uses_high_machine_approach(self.plan)):
+            target_custom = machine_arm_pose(self.plan, opened=next_state == "RAW_IN_MACHINE")
         if workpiece_target is None:
             workpiece_route = start_workpiece, start_workpiece
         elif self.mode == "visual_simulation":
@@ -656,16 +663,19 @@ class MachineTendingCoordinator(Node):
         if self.mode != "visual_simulation":
             return True
         previous = list(self.visual_carrier_positions)
-        configured_goal = list(self.plan["stations"][station]["visual_carrier_joints"])
-        start, goal = nearest_visual_route(previous, configured_goal)
+        route = carrier_visual_route(self.plan, station, previous)
+        start, goal = route[0][0], route[-1][1]
         motion_id = f"{self.fsm.trial_id}:{self.experiment_logger.active['sequence']}"
         details = {
             "motion_id": motion_id, "station": station,
             "start_joints_rad": start, "goal_joints_rad": goal,
-            "configured_goal_joints_rad": configured_goal,
+            "configured_goal_joints_rad": self.plan["stations"][station]["visual_carrier_joints"],
             "previous_joints_rad": previous,
-            "path_policy": "shortest_equivalent_visual_route_within_limits",
-            "nontrivial": max(abs(a - b) for a, b in zip(start, goal)) > 1e-6,
+            "path_policy": ("tower_clearance_waypoints" if len(route) > 1
+                            else "shortest_equivalent_visual_route_within_limits"),
+            "waypoints_rad": [end for _, end, _ in route],
+            "nontrivial": any(max(abs(a - b) for a, b in zip(begin, end)) > 1e-6
+                              for begin, end, _ in route),
             "is_reposition": station != "HOME",
             "evidence_kind": "visual_joint_publication",
         }
@@ -682,32 +692,37 @@ class MachineTendingCoordinator(Node):
         emit("REQUESTED")
         emit("ACCEPTED")  # Accepted by the visual adapter, not a ROS action server.
         completed = self._animate_carrier_visual_impl(
-            station, duration_s, deadline, cancelled
+            station, duration_s, deadline, cancelled, route=route,
         )
         emit("COMPLETED" if completed else "FAILED")
         return completed
 
-    def _animate_carrier_visual_impl(self, station, duration_s, deadline, cancelled):
+    def _animate_carrier_visual_impl(self, station, duration_s, deadline, cancelled, route=None):
         if self.mode != "visual_simulation":
             return True
-        start = list(self.visual_carrier_positions)
-        start, goal = nearest_visual_route(
-            start, self.plan["stations"][station]["visual_carrier_joints"]
-        )
-        ticks = max(1, int(duration_s * self.visual_time_scale * 20))
-        interval = duration_s * self.visual_time_scale / ticks
-        for tick in range(1, ticks + 1):
-            if cancelled() or time.monotonic() >= deadline:
-                return False
-            alpha = tick / ticks
-            smooth = 3 * alpha * alpha - 2 * alpha * alpha * alpha
-            self.visual_carrier_positions = [
-                a + (b - a) * smooth for a, b in zip(start, goal)
-            ]
-            self._publish_visual_joints()
-            rclpy.spin_once(self, timeout_sec=min(
-                interval, max(0.0, deadline - time.monotonic())
-            ))
+        if route is None:
+            route = carrier_visual_route(self.plan, station, self.visual_carrier_positions)
+        segment_duration = duration_s * self.visual_time_scale / len(route)
+        ticks = max(1, int(segment_duration * 20))
+        interval = segment_duration / ticks
+        for start, goal, local_goal in route:
+            local_start = self.custom_positions if local_goal is not None else None
+            for tick in range(1, ticks + 1):
+                if cancelled() or time.monotonic() >= deadline:
+                    return False
+                alpha = tick / ticks
+                smooth = 3 * alpha * alpha - 2 * alpha * alpha * alpha
+                self.visual_carrier_positions = [
+                    a + (b - a) * smooth for a, b in zip(start, goal)
+                ]
+                if local_goal is not None:
+                    self.custom_positions = [
+                        a + (b - a) * smooth for a, b in zip(local_start, local_goal)
+                    ]
+                self._publish_visual_joints()
+                rclpy.spin_once(self, timeout_sec=min(
+                    interval, max(0.0, deadline - time.monotonic())
+                ))
 
         # Publish the exact final carrier pose repeatedly so
         # robot_state_publisher consumes it and emits the corresponding final
@@ -761,6 +776,17 @@ class MachineTendingCoordinator(Node):
         command_id = (self.fsm.trial_id, step["name"])
         before = self._current_base_transform(deadline, cancelled)
         workspace = self.plan["workspace"]
+        if (self.mode == "visual_simulation"
+                and step["target"] in ("MACHINE_LOAD", "MACHINE_UNLOAD")
+                and uses_high_machine_approach(self.plan)):
+            # Gate the reachable approach above the rim with the visual wrist
+            # envelope. The workpiece rests farther across the tower top.
+            target_xyz = MACHINE_APPROACH_XYZ
+            workspace = {
+                **workspace,
+                **{side: {**workspace[side], "max_radius_m": MACHINE_APPROACH_RADIUS_M}
+                   for side in ("left", "right")},
+            }
         reach = evaluate_reachability(
             target_xyz, before, workspace, workspace["required_arms"]
         )
