@@ -16,6 +16,10 @@ STATION_IDS = (
 )
 STATION_SLOT = dict(zip(STATION_IDS, ("s1", "s2", "s3", "s4", "s5")))
 
+# The upright workpiece cylinder in machine_tending_cell.xacro.
+WORKPIECE_RADIUS_M = 0.055
+WORKPIECE_HALF_HEIGHT_M = 0.06
+
 
 class WorkcellError(ValueError):
     """Invalid visual workcell configuration."""
@@ -70,10 +74,14 @@ def station_for_target(workcell, target):
     raise WorkcellError(f"unknown interaction target {target}")
 
 
-def target_world_xyz(workcell, target):
-    """Transform a station-local XYZ target into world using its RPY pose."""
-    station = workcell["stations"][station_for_target(workcell, target)]
+def target_world_xyz(workcell, target, *, for_workpiece=False):
+    """Transform a target into world, placing the rendered cylinder atop the CNC."""
+    station_id = station_for_target(workcell, target)
+    station = workcell["stations"][station_id]
     x, y, z = station["targets"][target]
+    on_machine = for_workpiece and station_id == "CNC_MACHINE"
+    if on_machine:
+        z = station["size_xyz_m"][2]
     roll, pitch, yaw = station["pose_rpy_rad"]
     cr, sr = math.cos(roll), math.sin(roll)
     cp, sp = math.cos(pitch), math.sin(pitch)
@@ -83,7 +91,10 @@ def target_world_xyz(workcell, target):
         sy * cp * x + (sy * sp * sr + cy * cr) * y + (sy * sp * cr - cy * sr) * z,
         -sp * x + cp * sr * y + cp * cr * z,
     )
-    return [origin + offset for origin, offset in zip(station["pose_xyz_m"], rotated)]
+    xyz = [origin + offset for origin, offset in zip(station["pose_xyz_m"], rotated)]
+    if on_machine:
+        xyz[2] += WORKPIECE_HALF_HEIGHT_M
+    return xyz
 
 
 def xacro_station_arguments(workcell):

@@ -1,16 +1,21 @@
-"""Angular winding, model limits and side-exchange regression fixtures."""
+"""Visual arm routing and workpiece placement regressions."""
 
 import json
 import math
 from pathlib import Path
 import unittest
+import xml.etree.ElementTree as ET
 
 from carrier_control.visual_motion import (
-    nearest_visual_route, swapped_arm_plan, UR5_VISUAL_LIMITS,
+    nearest_visual_route, sample_workpiece_route, swapped_arm_plan,
+    UR5_VISUAL_LIMITS, workpiece_visual_route,
 )
+from carrier_control.workcell_model import target_world_xyz
 
 
 CONFIG = Path(__file__).parents[1] / 'config/machine_tending.json'
+CELL_XACRO = (CONFIG.parents[2] / 'carrier_description' / 'urdf' /
+              'machine_tending_cell.xacro')
 
 
 class TestVisualMotion(unittest.TestCase):
@@ -76,6 +81,47 @@ class TestVisualMotion(unittest.TestCase):
             self.assertEqual(swapped['bimanual_poses'][name], pose[2:] + pose[:2])
         with self.assertRaises(ValueError):
             swapped_arm_plan(swapped)
+
+    def test_workpiece_clears_the_cnc_tower_and_rests_on_top_in_all_layouts(self):
+        cylinder = ET.parse(CELL_XACRO).find(".//link[@name='workpiece']/visual/geometry/cylinder")
+        radius = float(cylinder.attrib['radius'])
+        half_height = float(cylinder.attrib['length']) / 2.0
+        for config in (CONFIG, *sorted(CONFIG.parent.glob('scenario_*.json'))):
+            with self.subTest(layout=config.name):
+                workcell = json.loads(config.read_text())['workcell']
+                machine = workcell['stations']['CNC_MACHINE']
+                machine_x, machine_y, base_z = machine['pose_xyz_m']
+                width, depth, height = machine['size_xyz_m']
+                top = base_z + height
+                yaw = machine['pose_rpy_rad'][2]
+                staging = target_world_xyz(workcell, 'STAGE_INSPECT')
+                load = workpiece_visual_route(workcell, staging, 'STAGE_INSPECT',
+                                              'MACHINE_LOAD')
+                landed = sample_workpiece_route(load, 1.0)
+                self.assertEqual(landed[:2], target_world_xyz(workcell, 'MACHINE_LOAD')[:2])
+                self.assertAlmostEqual(landed[2] - half_height, top)
+                rising = sample_workpiece_route(load, 0.15)
+                self.assertGreater(rising[2], staging[2])
+                self.assertGreater(math.dist(rising[:2], staging[:2]), 0.0)
+                self.assertGreater(sample_workpiece_route(load, 0.5)[2], landed[2])
+
+                regrasp = workpiece_visual_route(workcell, landed, 'MACHINE_LOAD',
+                                                 'MACHINE_UNLOAD')
+                self.assertEqual(regrasp, (landed, landed))
+                unload = workpiece_visual_route(workcell, landed, 'MACHINE_UNLOAD',
+                                                'OUTPUT_UNLOAD')
+                self.assertEqual(sample_workpiece_route(unload, 1.0),
+                                 target_world_xyz(workcell, 'OUTPUT_UNLOAD'))
+                for route in (load, unload):
+                    for i in range(201):
+                        x, y, z = sample_workpiece_route(route, i / 200)
+                        dx, dy = x - machine_x, y - machine_y
+                        local_x = dx * math.cos(yaw) + dy * math.sin(yaw)
+                        local_y = -dx * math.sin(yaw) + dy * math.cos(yaw)
+                        edge_distance = math.hypot(max(0.0, abs(local_x) - width / 2),
+                                                   max(0.0, abs(local_y) - depth / 2))
+                        if edge_distance <= radius:
+                            self.assertGreaterEqual(z - half_height, top - 1e-9)
 
 
 if __name__ == '__main__':

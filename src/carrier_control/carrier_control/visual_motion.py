@@ -1,4 +1,4 @@
-"""Visual-only angular routing and exchanged, mirrored local-arm poses."""
+"""Visual-only carrier, workpiece and local-arm motion."""
 
 import argparse
 from copy import deepcopy
@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 
 from carrier_control.workflow import load_plan, validate_plan
+from carrier_control.workcell_model import WORKPIECE_RADIUS_M, target_world_xyz
 
 
 # Stock Humble UR5 model limits, not physical controller configuration.
@@ -14,6 +15,7 @@ UR5_VISUAL_LIMITS = ((-math.tau, math.tau), (-math.tau, math.tau),
                      (-math.pi, math.pi), (-math.tau, math.tau),
                      (-math.tau, math.tau), (-math.tau, math.tau))
 ARM_LAYOUT = 'swapped_mirrored'
+MACHINE_CLEARANCE_M = 0.05
 
 
 def nearest_visual_route(start, configured_goal, limits=UR5_VISUAL_LIMITS):
@@ -46,6 +48,46 @@ def nearest_visual_route(start, configured_goal, limits=UR5_VISUAL_LIMITS):
         starts.append(a)
         goals.append(b)
     return starts, goals
+
+
+def workpiece_visual_route(workcell, start, start_target, target):
+    """Route the cylinder via a raised waypoint when moving to or from the CNC."""
+    goal = target_world_xyz(workcell, target, for_workpiece=True)
+    machine = workcell["stations"]["CNC_MACHINE"]
+    leaving = start_target in machine["targets"]
+    entering = target in machine["targets"]
+    if leaving == entering:
+        return start, goal
+
+    away, on_machine = (start, goal) if entering else (goal, start)
+    dx, dy = on_machine[0] - away[0], on_machine[1] - away[1]
+    travel = math.hypot(dx, dy)
+    machine_x, machine_y, _ = machine["pose_xyz_m"]
+    width, depth, _ = machine["size_xyz_m"]
+    # The expanded footprint bounds the tower and the cylinder at any yaw.
+    footprint_radius = math.hypot(width, depth) / 2.0 + WORKPIECE_RADIUS_M
+    room_to_rise = math.hypot(away[0] - machine_x, away[1] - machine_y) - footprint_radius
+    fraction = max(0.0, min(0.5, room_to_rise / travel)) if travel else 0.0
+    clearance = [
+        away[0] + dx * fraction,
+        away[1] + dy * fraction,
+        max(away[2], on_machine[2]) + MACHINE_CLEARANCE_M,
+    ]
+    return start, clearance, goal
+
+
+def sample_workpiece_route(route, progress):
+    """Ease each segment of a two- or three-point route over normalized time."""
+    if progress == 1.0:
+        return list(route[-1])
+    segment_progress = progress * (len(route) - 1)
+    segment = int(segment_progress)
+    alpha = segment_progress - segment
+    smooth = 3.0 * alpha * alpha - 2.0 * alpha * alpha * alpha
+    return [
+        start + (goal - start) * smooth
+        for start, goal in zip(route[segment], route[segment + 1])
+    ]
 
 
 def swapped_arm_plan(plan):

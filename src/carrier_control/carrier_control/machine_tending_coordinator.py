@@ -31,7 +31,9 @@ from carrier_control.metrics import (
 )
 from carrier_control.machine_tending_fsm import FSMError, MachineTendingFSM, StepOutcome
 from carrier_control.reachability import evaluate_reachability
-from carrier_control.visual_motion import nearest_visual_route
+from carrier_control.visual_motion import (
+    nearest_visual_route, sample_workpiece_route, workpiece_visual_route,
+)
 from carrier_control.workflow import PROCESS_PHASES, WorkflowError, load_plan
 from carrier_control.waypoints import UR5_JOINT_NAMES
 from carrier_control.workcell_model import station_for_target, target_world_xyz
@@ -464,15 +466,23 @@ class MachineTendingCoordinator(Node):
         start_workpiece = list(self.workpiece_positions)
         start_carrier = list(self.visual_carrier_positions)
         target_custom = list(self.plan["bimanual_poses"][pose_name])
-        target_workpiece = list(self.workpiece_positions)
         target_carrier = list(self.visual_carrier_positions)
         if self.mode == "visual_simulation" and station_name is not None:
             start_carrier, target_carrier = nearest_visual_route(
                 start_carrier, self.plan["stations"][station_name]["visual_carrier_joints"]
             )
         workpiece_target = self._state_target(next_state)
-        if workpiece_target is not None:
-            target_workpiece = target_world_xyz(self.plan["workcell"], workpiece_target)
+        if workpiece_target is None:
+            workpiece_route = start_workpiece, start_workpiece
+        elif self.mode == "visual_simulation":
+            workpiece_route = workpiece_visual_route(
+                self.plan["workcell"], start_workpiece, self._state_target(self.workpiece_state),
+                workpiece_target,
+            )
+        else:
+            workpiece_route = start_workpiece, target_world_xyz(
+                self.plan["workcell"], workpiece_target
+            )
 
         def emit(result):
             if self.mode == "visual_simulation":
@@ -507,10 +517,7 @@ class MachineTendingCoordinator(Node):
                 start + (target - start) * smooth
                 for start, target in zip(start_carrier, target_carrier)
             ]
-            self.workpiece_positions = [
-                start + (target - start) * smooth
-                for start, target in zip(start_workpiece, target_workpiece)
-            ]
+            self.workpiece_positions = sample_workpiece_route(workpiece_route, alpha)
             self._publish_visual_joints()
             if scaled_duration > 0:
                 rclpy.spin_once(self, timeout_sec=min(
